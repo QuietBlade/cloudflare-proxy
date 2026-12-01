@@ -191,10 +191,9 @@ installFetch(() => new Response('manifest-body', { status: 200 }));
     String(res.headers.get('X-Proxy-Auth-Source')));
 }
 
-// ---------- 6. 重定向到 S3 时剥离 Authorization ----------
+// ---------- 6. Docker blob 的 307 透传给客户端（不再由 worker 回源 S3） ----------
 const S3_URL = 'https://docker-images-prod.s3.amazonaws.com/blobs/sha256:abc?X-Amz-Signature=sig';
 installFetch((url) => {
-  if (url.indexOf('s3.amazonaws.com') !== -1) return new Response('blob', { status: 200 });
   if (url.indexOf('registry-1.docker.io') !== -1) {
     return new Response('', { status: 307, headers: { Location: S3_URL } });
   }
@@ -202,15 +201,14 @@ installFetch((url) => {
 });
 {
   const res = await run('/v2/library/nginx/blobs/sha256:abc', { Authorization: 'Bearer CLIENT_TOKEN' });
-  const s3call = calls[1];
-  ok('6.1 registry 收到客户端 Bearer',
+  ok('6.1 客户端 Bearer 透传给 registry',
     calls[0].auth === 'Bearer CLIENT_TOKEN', String(calls[0].auth));
-  ok('6.2 重定向到 S3 时剥离 Authorization',
-    !!s3call && s3call.url.indexOf('s3.amazonaws.com') !== -1 && s3call.auth === null,
-    s3call ? s3call.url + ' auth=' + String(s3call.auth) : 'no second call');
-  ok('6.3 S3 请求自动补 x-amz 头',
-    !!s3call && s3call.headers.get('x-amz-content-sha256') !== null);
-  ok('6.4 blob 正常返回', res.status === 200, String(res.status));
+  ok('6.2 307 与 Location 原样透传给客户端',
+    res.status === 307 && res.headers.get('Location') === S3_URL,
+    res.status + ' ' + String(res.headers.get('Location')));
+  ok('6.3 worker 不再回源 S3（让 docker 自己下）',
+    findCalls('s3.amazonaws.com').length === 0,
+    's3 calls=' + findCalls('s3.amazonaws.com').length);
 }
 
 // ---------- 7. ghcr / 第三方 registry 路径拼接 ----------

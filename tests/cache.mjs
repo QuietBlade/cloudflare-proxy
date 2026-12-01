@@ -1,15 +1,14 @@
 /**
  * 零依赖本地测试：node tests/cache.mjs
  *
- * 验证「token 缓存 + Docker 拉取缓存」：
+ * 验证「token 缓存 + manifest 拉取缓存 + blob 307 透传」：
  *   1. manifest 200（env 凭据）写缓存，Cache-Control max-age=120
- *   2. blob 200 写缓存，max-age=604800
- *   3. 缓存命中直接返回，不回源
- *   4. 带 Range 的续传请求不写缓存
- *   5. 客户端自带凭据的响应不写缓存（防私库内容进共享缓存）
- *   6. 非 200 不写缓存
- *   7. token 在有效期内复用，auth 服务只打一次
- *   8. 429 空 body 被补成可读 JSON
+ *   2. 缓存命中直接返回，不回源
+ *   3. 客户端自带凭据的响应不写缓存（防私库内容进共享缓存）
+ *   4. 非 200 不写缓存
+ *   5. token 在有效期内复用，auth 服务只打一次
+ *   6. 429 空 body 被补成可读 JSON
+ *   （blob 现在走 307 透传，见 tests/auth.mjs 第 6 组）
  */
 
 import fs from 'node:fs';
@@ -40,8 +39,6 @@ const worker = (await import(
 
 const BASE = 'https://proxy.example.com';
 const MANIFEST = '/v2/library/nginx/manifests/latest';
-const BLOB = '/v2/library/nginx/blobs/sha256:abc123';
-const CDN = 'https://cdn.example.com/blob?sig=1';
 const ENV = { DOCKER_USER: 'u', DOCKER_PASS: 'p' };
 
 let failures = 0;
@@ -84,16 +81,12 @@ function installFetch(opts = {}) {
       tokenCalls++;
       return json({ token: 'TOKEN_' + tokenCalls, expires_in: 300 });
     }
-    if (url.includes('cdn.example.com')) {
-      return new Response('BLOB_BYTES', { status: 200, headers: { 'content-type': 'application/octet-stream', 'content-length': '10' } });
-    }
     if (url.includes('registry-1.docker.io')) {
       if (!headers.get('Authorization')) return challenge(scope);
       if (url.includes('/manifests/')) {
         if (opts.empty429) return new Response('', { status: 429, headers: { 'content-length': '0' } });
         return new Response('MANIFEST_BYTES', { status: opts.manifestStatus || 200, headers: { 'content-type': 'application/vnd.oci.image.index.v1+json', 'content-length': '14' } });
       }
-      if (url.includes('/blobs/')) return new Response('', { status: 307, headers: { Location: CDN } });
       return new Response('{}', { status: 200 }); // /v2/ ping
     }
     throw new Error('unexpected fetch: ' + url);
@@ -126,67 +119,50 @@ installFetch();
   ok('1.2 manifest 缓存 120s', putList.some((p) => p.cc.includes('max-age=120')), JSON.stringify(putList.map((p) => p.cc)));
 }
 
-// ---------- 2. blob 写缓存 max-age=604800 ----------
-resetAll();
-installFetch();
-{
-  await run(BLOB, ENV);
-  ok('2.1 blob 200 写缓存', putList.some((p) => p.key === BASE + BLOB), JSON.stringify(putList.map((p) => p.key)));
-  ok('2.2 blob 缓存 604800s', putList.some((p) => p.cc.includes('max-age=604800')), JSON.stringify(putList.map((p) => p.cc)));
-}
-
-// ---------- 3. 缓存命中直接返回，不回源 ----------
+// ---------- 2. 缓存命中直接返回，不回源 ----------
 resetAll();
 {
   store.set(BASE + MANIFEST, new Response('CACHED_MANIFEST', { status: 200, headers: { 'content-type': 'application/vnd.oci.image.index.v1+json' } }));
   installFetch(() => { throw new Error('should not fetch'); });
   const res = await run(MANIFEST, ENV);
-  ok('3.1 缓存命中返回缓存内容', (await res.text()) === 'CACHED_MANIFEST');
-  ok('3.2 命中时没有回源', fetchCalls.length === 0, 'fetchCalls=' + fetchCalls.length);
+  ok('2.1 缓存命中返回缓存内容', (await res.text()) === 'CACHED_MANIFEST');
+  ok('2.2 命中时没有回源', fetchCalls.length === 0, 'fetchCalls=' + fetchCalls.length);
 }
 
-// ---------- 4. Range 续传不写缓存 ----------
-resetAll();
-installFetch();
-{
-  await run(BLOB, ENV, { Range: 'bytes=0-100' });
-  ok('4.1 带 Range 的请求不写缓存', putList.length === 0, 'put=' + putList.length);
-}
-
-// ---------- 5. 客户端凭据的响应不写缓存 ----------
+// ---------- 3. 客户端凭据的响应不写缓存 ----------
 resetAll();
 installFetch();
 {
   const clientBasic = 'Basic ' + btoa('cu:cp');
   await run(MANIFEST, ENV, { Authorization: clientBasic });
-  ok('5.1 客户端凭据响应不写缓存', putList.length === 0, 'put=' + putList.length);
+  ok('3.1 客户端凭据响应不写缓存', putList.length === 0, 'put=' + putList.length);
 }
 
-// ---------- 6. 非 200 不写缓存 ----------
+// ---------- 4. 非 200 不写缓存 ----------
 resetAll();
 installFetch({ manifestStatus: 404 });
 {
   await run(MANIFEST, ENV);
-  ok('6.1 404 不写缓存', putList.length === 0, 'put=' + putList.length);
+  ok('4.1 404 不写缓存', putList.length === 0, 'put=' + putList.length);
 }
 
-// ---------- 7. token 有效期内复用（/v2/ ping 不经响应缓存） ----------
+// ---------- 5. token 有效期内复用（/v2/ ping 不经响应缓存） ----------
 resetAll();
 installFetch({ scope: 'repository:test/unique:pull' });
 {
   await run('/v2/', ENV);
   const afterFirst = tokenCalls;
   await run('/v2/', ENV);
-  ok('7.1 同一 scope 的 token 复用，auth 只打一次', afterFirst === 1 && tokenCalls === 1, 'tokenCalls=' + tokenCalls);
+  ok('5.1 同一 scope 的 token 复用，auth 只打一次', afterFirst === 1 && tokenCalls === 1, 'tokenCalls=' + tokenCalls);
 }
 
-// ---------- 8. 429 空 body 补可读 JSON ----------
+// ---------- 6. 429 空 body 补可读 JSON ----------
 resetAll();
 installFetch({ empty429: true });
 {
   const res = await run(MANIFEST, ENV);
   const body = await res.text();
-  ok('8.1 429 空 body 补成可读 JSON', res.status === 429 && body.includes('HTTP_429'), 'body=' + body);
+  ok('6.1 429 空 body 补成可读 JSON', res.status === 429 && body.includes('HTTP_429'), 'body=' + body);
 }
 
 console.log('');

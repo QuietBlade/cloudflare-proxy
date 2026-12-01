@@ -290,11 +290,18 @@ async function proxyWithAuth(targetUrl, request, isDocker, env, redirectCount = 
     }
   }
 
-  // ===== S3 / CDN 重定向 → 重新代理 =====
-  // 此时的 upstream 可能是第一次的 307，也可能是换 token 重试后拿到的 307
+  // ===== 重定向 =====
   if (upstream.status === 302 || upstream.status === 307) {
     const location = upstream.headers.get('Location');
     if (location) {
+      // Docker 的 blob 下载：307 直接透传给客户端，让 docker 自己去 CDN 下。
+      // docker 自带重试 + Range 续传，比 worker 反代稳：反代这一跳偶发静默断流，
+      // 客户端只能干等；透传后客户端能自己重试续传。预签名 URL 自带签名，无需 token。
+      if (isDocker) {
+        return wrapResponse(upstream);
+      }
+
+      // 非 Docker（GitHub 等）：继续反代，避免客户端直连被墙/慢的源
       let redirectHost = '';
       try { redirectHost = new URL(location).hostname; } catch { redirectHost = ''; }
 
@@ -303,12 +310,10 @@ async function proxyWithAuth(targetUrl, request, isDocker, env, redirectCount = 
         const upstreamAuth = upstream.headers.get('Authorization');
         if (upstreamAuth) redirHeaders.set('Authorization', upstreamAuth);
       } else {
-        // 关键：客户端凭据只发给 registry。S3/CDN 的预签名 URL 自身带签名，
-        // 再附带 Authorization 会被拒（Only one auth mechanism allowed）
+        // 预签名 URL 自带签名，不能再带第二种认证（Only one auth mechanism allowed）
         redirHeaders.delete('Authorization');
       }
 
-      // 重定向到存储节点后不再视为 Docker 鉴权
       return proxyWithAuth(location, new Request(location, {
         method: request.method,
         headers: redirHeaders,
@@ -388,17 +393,16 @@ function getCache() {
   return caches.default;
 }
 
-/** blob 按 sha256 内容寻址不可变 → 长缓存；manifest(tag) 可变 → 短缓存 */
+/** 只缓存 manifest(tag 可变，短缓存)；blob 已改 307 透传、不经 worker 回源 */
 function dockerCacheTtl(pathname) {
-  if (pathname.includes('/blobs/')) return 604800; // 7 天
   if (pathname.includes('/manifests/')) return 120; // 2 分钟
   return 0;
 }
 
 /**
  * Docker 请求走一层 pull-through 缓存：
- *   blob 缓存后第二次拉同一层直接从 CF 边缘出，既稳定又不再消耗 Docker Hub 额度；
- *   manifest 短缓存避免频繁回源触发限流。
+ *   manifest(tag 可变) 短缓存，避免频繁回源触发限流。
+ *   blob 下载走 307 透传（见 proxyWithAuth），不经 worker 回源，故不缓存。
  * 带 Range 的续传、非 GET、以及客户端自带凭据的响应都不缓存（后者防私库内容进共享缓存）。
  */
 async function dockerProxyWithCache(request, docker, env, diag, ctx) {
