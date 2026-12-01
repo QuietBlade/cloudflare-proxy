@@ -34,6 +34,7 @@ const ENV_BASIC = 'Basic ' + btoa('envuser:envpass');
 let failures = 0;
 let checks = 0;
 let calls = [];
+let challengeSeq = 0;
 
 function ok(name, cond, detail) {
   checks++;
@@ -72,10 +73,12 @@ function json(body, status) {
 }
 
 function challenge() {
+  // 每次给一个唯一 scope，避免 token 缓存让不同用例之间互相污染（生产里不同镜像本就不同 scope）
+  challengeSeq++;
   return new Response('', {
     status: 401,
     headers: {
-      'WWW-Authenticate': 'Bearer realm="https://auth.docker.io/token",service="registry.docker.io"',
+      'WWW-Authenticate': 'Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:test/repo' + challengeSeq + ':pull"',
     },
   });
 }

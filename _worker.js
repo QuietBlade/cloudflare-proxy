@@ -163,6 +163,22 @@ function parseAuthParams(wwwAuth) {
 // Docker Auth Token
 // ============================================================
 
+// token 缓存：同一 realm+service+scope+凭据 的 token 有效期内复用，
+// 大幅减少对 auth.docker.io 的请求（429 的重要来源）
+const tokenCache = new Map();
+
+function getCachedToken(key) {
+  const hit = tokenCache.get(key);
+  if (hit && hit.expireAt > Date.now()) return hit.token;
+  if (hit) tokenCache.delete(key);
+  return null;
+}
+
+function cacheToken(key, token, expiresIn) {
+  const ttl = Math.max(30, (expiresIn || 300) - 60); // 提前 60s 过期，留余量
+  tokenCache.set(key, { token: token, expireAt: Date.now() + ttl * 1000 });
+}
+
 /**
  * 用凭据换 token。
  * 依次尝试：客户端 Basic 凭据 → env 凭据 → 匿名，任一步成功即返回。
@@ -199,6 +215,10 @@ async function fetchDockerToken(wwwAuth, env, clientAuth) {
   unique.push({ source: 'anonymous', header: null });
 
   for (const attempt of unique) {
+    const cacheKey = tokenUrl.toString() + '|' + attempt.source + '|' + (attempt.header || '');
+    const cached = getCachedToken(cacheKey);
+    if (cached) return { token: cached, source: attempt.source };
+
     try {
       const fetchHeaders = { Accept: 'application/json' };
       if (attempt.header) fetchHeaders.Authorization = attempt.header;
@@ -209,7 +229,10 @@ async function fetchDockerToken(wwwAuth, env, clientAuth) {
 
       const data = await res.json();
       const token = data.token || data.access_token;
-      if (token) return { token: token, source: attempt.source };
+      if (token) {
+        cacheToken(cacheKey, token, data.expires_in);
+        return { token: token, source: attempt.source };
+      }
     } catch (err) {
       // 网络/解析异常同样降级到下一档
     }
@@ -294,6 +317,14 @@ async function proxyWithAuth(targetUrl, request, isDocker, env, redirectCount = 
     }
   }
 
+  // 上游 >=400 且 GET 空 body（限流的 429 偶发无 body）：补一个可读的 registry 错误 JSON，
+  // 避免 docker 报 "error parsing HTTP 429 response body: unexpected end of JSON input"
+  if (upstream.status >= 400 && request.method === 'GET' && upstream.headers.get('content-length') === '0') {
+    return new Response(
+      JSON.stringify({ errors: [{ code: 'HTTP_' + upstream.status, message: 'upstream returned ' + upstream.status }] }),
+      { status: upstream.status, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } },
+    );
+  }
   return wrapResponse(upstream);
 }
 
@@ -348,6 +379,56 @@ function parseDockerPath(pathname, search) {
 }
 
 // ============================================================
+// Docker 拉取缓存（pull-through）
+// ============================================================
+
+/** Cache API 在 Node 里不存在，用懒加载避免本地测试导入时报错 */
+function getCache() {
+  if (typeof caches === 'undefined') return null;
+  return caches.default;
+}
+
+/** blob 按 sha256 内容寻址不可变 → 长缓存；manifest(tag) 可变 → 短缓存 */
+function dockerCacheTtl(pathname) {
+  if (pathname.includes('/blobs/')) return 604800; // 7 天
+  if (pathname.includes('/manifests/')) return 120; // 2 分钟
+  return 0;
+}
+
+/**
+ * Docker 请求走一层 pull-through 缓存：
+ *   blob 缓存后第二次拉同一层直接从 CF 边缘出，既稳定又不再消耗 Docker Hub 额度；
+ *   manifest 短缓存避免频繁回源触发限流。
+ * 带 Range 的续传、非 GET、以及客户端自带凭据的响应都不缓存（后者防私库内容进共享缓存）。
+ */
+async function dockerProxyWithCache(request, docker, env, diag, ctx) {
+  if (request.method !== 'GET' || request.headers.has('Range')) {
+    return proxyWithAuth(docker.targetUrl, request, docker.isDocker, env, 0, diag);
+  }
+
+  const cache = getCache();
+  const ttl = dockerCacheTtl(new URL(request.url).pathname);
+
+  if (cache && ttl > 0) {
+    try {
+      const cached = await cache.match(request.url);
+      if (cached) { diag.source = 'cache'; return cached; }
+    } catch (err) { /* 缓存异常不影响拉取 */ }
+  }
+
+  const res = await proxyWithAuth(docker.targetUrl, request, docker.isDocker, env, 0, diag);
+
+  if (cache && ttl > 0 && res.status === 200 && diag.source !== 'client') {
+    try {
+      const clone = res.clone();
+      clone.headers.set('Cache-Control', 'public, max-age=' + ttl);
+      ctx.waitUntil(cache.put(request.url, clone));
+    } catch (err) { /* 写缓存失败不阻塞返回 */ }
+  }
+  return res;
+}
+
+// ============================================================
 // 主入口
 // ============================================================
 
@@ -362,7 +443,7 @@ export default {
     const docker = parseDockerPath(pathname, search);
     if (docker) {
       const diag = { source: null };
-      const res = await proxyWithAuth(docker.targetUrl, request, docker.isDocker, env, 0, diag);
+      const res = await dockerProxyWithCache(request, docker, env, diag, ctx);
 
       // 诊断：只暴露「用了哪一档凭据」，不含任何凭据内容
       const source = diag.source || 'none';
